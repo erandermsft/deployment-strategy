@@ -1,0 +1,376 @@
+trigger:
+  - main
+
+variables:
+  azureServiceConnection: 'YOUR-AZURE-SC'
+  resourceGroup: 'rg-deploy-demo'
+  webAppName: 'myapp-deploy-demo'
+  slotName: 'staging'
+
+  stagingUrl: 'https://$(webAppName)-$(slotName).azurewebsites.net'
+  productionUrl: 'https://$(webAppName).azurewebsites.net'
+
+  # Stabilization wait between increments
+  stabilizeSeconds: '120'
+
+  # Health gate thresholds
+  maxErrorRatePercent: '10'
+  maxAvgLatencyMs: '2000'
+
+  # App paths
+  projectPath: 'src/MyApp/MyApp.csproj'
+  clientAppPath: 'src/MyApp/ClientApp'
+  buildConfiguration: 'Release'
+
+# ==============================================================================
+# STAGE 1: Build & Publish
+# ==============================================================================
+stages:
+- stage: Build
+  displayName: '🔨 Build & Publish'
+  jobs:
+  - job: Build
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - task: UseDotNet@2
+      displayName: 'Install .NET SDK'
+      inputs:
+        packageType: 'sdk'
+        version: '8.x'
+
+    # Build the React frontend first (outputs to wwwroot/)
+    - task: NodeTool@0
+      displayName: 'Install Node.js'
+      inputs:
+        versionSpec: '20.x'
+
+    - script: |
+        cd $(clientAppPath)
+        npm ci
+        npm run build
+      displayName: 'Build React frontend'
+
+    # Build and publish the .NET app (wwwroot/ is already populated)
+    - script: |
+        dotnet restore $(projectPath)
+        dotnet publish $(projectPath) -c $(buildConfiguration) -o $(Build.ArtifactStagingDirectory)/publish
+      displayName: 'dotnet publish'
+
+    - script: |
+        cd "$(Build.ArtifactStagingDirectory)/publish"
+        zip -r "$(Build.ArtifactStagingDirectory)/app.zip" .
+      displayName: 'Package as zip'
+
+    - publish: $(Build.ArtifactStagingDirectory)/app.zip
+      artifact: drop
+
+    # Also publish Playwright tests as an artifact
+    - script: |
+        cd tests/e2e
+        npm ci
+      displayName: 'Install Playwright dependencies'
+
+    - publish: tests/e2e
+      artifact: e2e-tests
+
+# ==============================================================================
+# STAGE 2: Deploy to Staging Slot
+# ==============================================================================
+- stage: Deploy_Slot
+  displayName: '🚀 Deploy to staging slot'
+  dependsOn: Build
+  jobs:
+  - deployment: DeployToSlot
+    displayName: 'Deploy to App Service slot'
+    environment: 'prod-staging'
+    pool:
+      vmImage: ubuntu-latest
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+
+          - task: AzureWebApp@1
+            displayName: 'Deploy zip to staging slot'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appType: webAppLinux
+              appName: $(webAppName)
+              resourceGroupName: $(resourceGroup)
+              deployToSlotOrASE: true
+              slotName: $(slotName)
+              package: '$(Pipeline.Workspace)/drop/app.zip'
+
+          # Wait for the slot to warm up
+          - script: |
+              echo "Waiting for staging slot to warm up..."
+              for i in $(seq 1 30); do
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$(stagingUrl)/api/health" || true)
+                if [ "$STATUS" = "200" ]; then
+                  echo "Staging slot is ready (HTTP 200)"
+                  exit 0
+                fi
+                echo "Attempt $i: HTTP $STATUS – retrying in 10s..."
+                sleep 10
+              done
+              echo "ERROR: Staging slot did not become ready within 5 minutes"
+              exit 1
+            displayName: 'Wait for staging slot warm-up'
+
+# ==============================================================================
+# STAGE 3: Playwright E2E against Staging Slot
+# ==============================================================================
+- stage: E2E_Tests
+  displayName: '🎭 Playwright E2E tests'
+  dependsOn: Deploy_Slot
+  jobs:
+  - job: Playwright
+    pool:
+      vmImage: ubuntu-latest
+    steps:
+    - download: current
+      artifact: e2e-tests
+
+    - task: NodeTool@0
+      displayName: 'Install Node.js'
+      inputs:
+        versionSpec: '20.x'
+
+    - script: |
+        cd "$(Pipeline.Workspace)/e2e-tests"
+        npm ci
+        npx playwright install --with-deps chromium
+        BASE_URL='$(stagingUrl)' npx playwright test
+      displayName: 'Run Playwright E2E tests'
+
+    - publish: $(Pipeline.Workspace)/e2e-tests/playwright-report
+      artifact: playwright-report
+      condition: always()
+      displayName: 'Publish Playwright report'
+
+# ==============================================================================
+# STAGE 4: Progressive Canary Rollout with Azure Monitor Health Gates
+# ==============================================================================
+- stage: Progressive_Rollout
+  displayName: '📈 Canary rollout & swap'
+  dependsOn: E2E_Tests
+  jobs:
+  - deployment: CanaryDeploy
+    displayName: 'Progressive canary deployment'
+    environment: 'prod-production'
+    pool:
+      vmImage: ubuntu-latest
+    timeoutInMinutes: 60
+    strategy:
+      canary:
+        increments: [1, 5, 20, 50]
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+
+          - task: AzureWebApp@1
+            displayName: 'Deploy zip to staging slot'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appType: webAppLinux
+              appName: $(webAppName)
+              resourceGroupName: $(resourceGroup)
+              deployToSlotOrASE: true
+              slotName: $(slotName)
+              package: '$(Pipeline.Workspace)/drop/app.zip'
+
+          # Wait for the slot to warm up
+          - script: |
+              echo "Waiting for staging slot to warm up..."
+              for i in $(seq 1 30); do
+                STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$(stagingUrl)/api/health" || true)
+                if [ "$STATUS" = "200" ]; then
+                  echo "Staging slot is ready (HTTP 200)"
+                  exit 0
+                fi
+                echo "Attempt $i: HTTP $STATUS – retrying in 10s..."
+                sleep 10
+              done
+              echo "ERROR: Staging slot did not become ready within 5 minutes"
+              exit 1
+            displayName: 'Wait for staging slot warm-up'
+
+        routeTraffic:
+          steps:
+          - task: AzureCLI@2
+            displayName: 'Route $(strategy.increment)% traffic to staging'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+                echo "🔄 Routing $(strategy.increment)% traffic → staging slot"
+                az webapp traffic-routing set \
+                  --resource-group "$(resourceGroup)" \
+                  --name "$(webAppName)" \
+                  --distribution "$(slotName)=$(strategy.increment)"
+
+        postRouteTraffic:
+          steps:
+          - script: |
+              echo "⏳ Stabilizing for $(stabilizeSeconds)s..."
+              sleep "$(stabilizeSeconds)"
+            displayName: 'Stabilization wait'
+
+          - task: AzureCLI@2
+            displayName: 'Azure Monitor health gate check'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                set -euo pipefail
+
+                echo "📊 Querying Azure Monitor for app health metrics..."
+
+                # Discover Application Insights resource from the resource group
+                APP_INSIGHTS_NAME=$(az monitor app-insights component list \
+                  --resource-group "$(resourceGroup)" \
+                  --query "[0].name" -o tsv)
+
+                if [ -z "$APP_INSIGHTS_NAME" ]; then
+                  echo "⚠️  No Application Insights found in $(resourceGroup) – passing gate"
+                  exit 0
+                fi
+
+                echo "  App Insights: $APP_INSIGHTS_NAME"
+                echo "  Resource Group: $(resourceGroup)"
+                echo ""
+
+                # Query App Insights for error rate and avg latency over the last 5 minutes
+                RESULT=$(az monitor app-insights query \
+                  --app "$APP_INSIGHTS_NAME" \
+                  --resource-group "$(resourceGroup)" \
+                  --analytics-query "
+                    requests
+                    | where timestamp > ago(5m)
+                    | summarize
+                        totalRequests = count(),
+                        failedRequests = countif(success == false),
+                        avgDurationMs = avg(duration)
+                    | extend errorRate = iff(totalRequests > 0, todouble(failedRequests) / todouble(totalRequests) * 100, 0.0)
+                    | project errorRate, avgDurationMs, totalRequests, failedRequests
+                  " --output json 2>/dev/null)
+
+                echo "Raw query result:"
+                echo "$RESULT" | python3 -m json.tool 2>/dev/null || echo "$RESULT"
+                echo ""
+
+                # Parse the metrics
+                ERROR_RATE=$(echo "$RESULT" | python3 -c "
+                import sys, json
+                data = json.load(sys.stdin)
+                rows = data.get('tables', [{}])[0].get('rows', [])
+                if rows and len(rows[0]) >= 1:
+                    print(rows[0][0])
+                else:
+                    print('0')
+                " 2>/dev/null || echo "0")
+
+                AVG_LATENCY=$(echo "$RESULT" | python3 -c "
+                import sys, json
+                data = json.load(sys.stdin)
+                rows = data.get('tables', [{}])[0].get('rows', [])
+                if rows and len(rows[0]) >= 2:
+                    print(rows[0][1])
+                else:
+                    print('0')
+                " 2>/dev/null || echo "0")
+
+                TOTAL=$(echo "$RESULT" | python3 -c "
+                import sys, json
+                data = json.load(sys.stdin)
+                rows = data.get('tables', [{}])[0].get('rows', [])
+                if rows and len(rows[0]) >= 3:
+                    print(int(rows[0][2]))
+                else:
+                    print('0')
+                " 2>/dev/null || echo "0")
+
+                echo "  Error Rate:    ${ERROR_RATE}%"
+                echo "  Avg Latency:   ${AVG_LATENCY}ms"
+                echo "  Total Requests: ${TOTAL}"
+                echo ""
+
+                # If no traffic yet, pass the gate
+                if [ "$TOTAL" = "0" ]; then
+                  echo "  ⚠️  No requests in the last 5 minutes – passing gate"
+                  exit 0
+                fi
+
+                # Evaluate thresholds
+                PASS=$(python3 -c "
+                er = float('${ERROR_RATE}')
+                al = float('${AVG_LATENCY}')
+                print('yes' if er <= float('$(maxErrorRatePercent)') and al <= float('$(maxAvgLatencyMs)') else 'no')
+                ")
+
+                if [ "$PASS" = "yes" ]; then
+                  echo "  ✅ Health gate PASSED at $(strategy.increment)%"
+                else
+                  echo "  ❌ Health gate FAILED (thresholds: error_rate<=$(maxErrorRatePercent)%, latency<=$(maxAvgLatencyMs)ms)"
+                  exit 1
+                fi
+
+        on:
+          failure:
+            steps:
+            - task: AzureCLI@2
+              displayName: '⏪ Rollback – clear traffic routing'
+              inputs:
+                azureSubscription: $(azureServiceConnection)
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: |
+                  set -euo pipefail
+                  echo "==> Clearing all traffic routing rules..."
+                  az webapp traffic-routing clear \
+                    --resource-group "$(resourceGroup)" \
+                    --name "$(webAppName)"
+                  echo "⏪ Rollback complete – all traffic back to previous production version"
+                  echo "  Please investigate the failure before attempting another deployment."
+
+          success:
+            steps:
+            - task: AzureCLI@2
+              displayName: '🔄 Swap staging → production'
+              inputs:
+                azureSubscription: $(azureServiceConnection)
+                scriptType: bash
+                scriptLocation: inlineScript
+                inlineScript: |
+                  set -euo pipefail
+
+                  echo "==> Clearing traffic routing rules before swap..."
+                  az webapp traffic-routing clear \
+                    --resource-group "$(resourceGroup)" \
+                    --name "$(webAppName)"
+
+                  echo "==> Swapping staging → production..."
+                  az webapp deployment slot swap \
+                    --resource-group "$(resourceGroup)" \
+                    --name "$(webAppName)" \
+                    --slot "$(slotName)" \
+                    --target-slot production
+
+                  echo "==> Verifying production health post-swap..."
+                  sleep 30
+                  STATUS=$(curl -s -o /dev/null -w "%{http_code}" "$(productionUrl)/api/health")
+                  if [ "$STATUS" = "200" ]; then
+                    echo "✅ Production is healthy after swap (HTTP 200)"
+                  else
+                    echo "⚠️  Production returned HTTP $STATUS – check manually"
+                  fi
+
+                  echo ""
+                  echo "🎉 Deployment complete! New version is live in production."

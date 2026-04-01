@@ -1,0 +1,33 @@
+# Build outputs
+bin/
+obj/
+publish/
+*.dll
+*.pdb
+
+# Node
+node_modules/
+
+# Azure Developer CLI
+.azure/
+
+# Environment files
+.env
+.env.*
+
+# IDE
+.vs/
+*.user
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test outputs
+playwright-report/
+test-results/
+
+# Build artifacts
+wwwroot/assets/
+dist/
+app.zip

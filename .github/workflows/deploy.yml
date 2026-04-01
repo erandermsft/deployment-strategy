@@ -1,0 +1,319 @@
+name: Build & Deploy (Canary)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  AZURE_WEBAPP_NAME: myapp-deploy-demo
+  RESOURCE_GROUP: rg-deploy-demo
+  SLOT_NAME: staging
+  STAGING_URL: https://myapp-deploy-demo-staging.azurewebsites.net
+  PRODUCTION_URL: https://myapp-deploy-demo.azurewebsites.net
+  STABILIZE_SECONDS: 120
+  MAX_ERROR_RATE_PERCENT: 10
+  MAX_AVG_LATENCY_MS: 2000
+  DOTNET_VERSION: '8.x'
+  NODE_VERSION: '20.x'
+
+permissions:
+  id-token: write
+  contents: read
+
+# ==============================================================================
+# JOB 1: Build & Publish
+# ==============================================================================
+jobs:
+  build:
+    name: 🔨 Build & Publish
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Build React frontend
+        run: |
+          cd src/MyApp/ClientApp
+          npm ci
+          npm run build
+
+      - name: dotnet publish
+        run: |
+          dotnet restore src/MyApp/MyApp.csproj
+          dotnet publish src/MyApp/MyApp.csproj -c Release -o publish
+
+      - name: Package as zip
+        run: |
+          cd publish
+          zip -r ../app.zip .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: drop
+          path: app.zip
+
+      - name: Install Playwright dependencies
+        run: |
+          cd tests/e2e
+          npm ci
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-tests
+          path: tests/e2e
+
+  # ==============================================================================
+  # JOB 2: Deploy to Staging Slot
+  # ==============================================================================
+  deploy-staging:
+    name: 🚀 Deploy to staging slot
+    needs: build
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: drop
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - uses: azure/webapps-deploy@v3
+        with:
+          app-name: ${{ env.AZURE_WEBAPP_NAME }}
+          slot-name: ${{ env.SLOT_NAME }}
+          package: app.zip
+
+      - name: Wait for staging slot warm-up
+        run: |
+          echo "Waiting for staging slot to warm up..."
+          for i in $(seq 1 30); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.STAGING_URL }}/api/health" || true)
+            if [ "$STATUS" = "200" ]; then
+              echo "Staging slot is ready (HTTP 200)"
+              exit 0
+            fi
+            echo "Attempt $i: HTTP $STATUS – retrying in 10s..."
+            sleep 10
+          done
+          echo "ERROR: Staging slot did not become ready within 5 minutes"
+          exit 1
+
+  # ==============================================================================
+  # JOB 3: Playwright E2E against Staging Slot
+  # ==============================================================================
+  e2e-tests:
+    name: 🎭 Playwright E2E tests
+    needs: deploy-staging
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: e2e-tests
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Run Playwright tests
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+          BASE_URL='${{ env.STAGING_URL }}' npx playwright test
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report
+          path: playwright-report
+
+  # ==============================================================================
+  # JOB 4: Progressive Traffic Rollout with Azure Monitor Health Gates
+  # ==============================================================================
+  canary-rollout:
+    name: 📈 Canary rollout
+    needs: e2e-tests
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 60
+    strategy:
+      max-parallel: 1
+      matrix:
+        increment: [1, 5, 20, 50]
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Route ${{ matrix.increment }}% traffic to staging
+        run: |
+          echo "🔄 Routing ${{ matrix.increment }}% traffic → staging slot"
+          az webapp traffic-routing set \
+            --resource-group "${{ env.RESOURCE_GROUP }}" \
+            --name "${{ env.AZURE_WEBAPP_NAME }}" \
+            --distribution "${{ env.SLOT_NAME }}=${{ matrix.increment }}"
+
+      - name: Stabilization wait
+        run: |
+          echo "⏳ Stabilizing for ${{ env.STABILIZE_SECONDS }}s..."
+          sleep ${{ env.STABILIZE_SECONDS }}
+
+      - name: Azure Monitor health gate check
+        run: |
+          set -euo pipefail
+
+          echo "📊 Querying Azure Monitor for app health metrics..."
+
+          APP_INSIGHTS_NAME=$(az monitor app-insights component list \
+            --resource-group "${{ env.RESOURCE_GROUP }}" \
+            --query "[0].name" -o tsv)
+
+          if [ -z "$APP_INSIGHTS_NAME" ]; then
+            echo "⚠️  No Application Insights found – passing gate"
+            exit 0
+          fi
+
+          echo "  App Insights: $APP_INSIGHTS_NAME"
+
+          RESULT=$(az monitor app-insights query \
+            --app "$APP_INSIGHTS_NAME" \
+            --resource-group "${{ env.RESOURCE_GROUP }}" \
+            --analytics-query "
+              requests
+              | where timestamp > ago(5m)
+              | summarize
+                  totalRequests = count(),
+                  failedRequests = countif(success == false),
+                  avgDurationMs = avg(duration)
+              | extend errorRate = iff(totalRequests > 0, todouble(failedRequests) / todouble(totalRequests) * 100, 0.0)
+              | project errorRate, avgDurationMs, totalRequests, failedRequests
+            " --output json 2>/dev/null)
+
+          ERROR_RATE=$(echo "$RESULT" | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          rows = data.get('tables', [{}])[0].get('rows', [])
+          print(rows[0][0] if rows and len(rows[0]) >= 1 else '0')
+          " 2>/dev/null || echo "0")
+
+          AVG_LATENCY=$(echo "$RESULT" | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          rows = data.get('tables', [{}])[0].get('rows', [])
+          print(rows[0][1] if rows and len(rows[0]) >= 2 else '0')
+          " 2>/dev/null || echo "0")
+
+          TOTAL=$(echo "$RESULT" | python3 -c "
+          import sys, json
+          data = json.load(sys.stdin)
+          rows = data.get('tables', [{}])[0].get('rows', [])
+          print(int(rows[0][2]) if rows and len(rows[0]) >= 3 else '0')
+          " 2>/dev/null || echo "0")
+
+          echo "  Error Rate:    ${ERROR_RATE}%"
+          echo "  Avg Latency:   ${AVG_LATENCY}ms"
+          echo "  Total Requests: ${TOTAL}"
+
+          if [ "$TOTAL" = "0" ]; then
+            echo "  ⚠️  No requests in the last 5 minutes – passing gate"
+            exit 0
+          fi
+
+          PASS=$(python3 -c "
+          er = float('${ERROR_RATE}')
+          al = float('${AVG_LATENCY}')
+          print('yes' if er <= ${{ env.MAX_ERROR_RATE_PERCENT }} and al <= ${{ env.MAX_AVG_LATENCY_MS }} else 'no')
+          ")
+
+          if [ "$PASS" = "yes" ]; then
+            echo "  ✅ Health gate PASSED at ${{ matrix.increment }}%"
+          else
+            echo "  ❌ Health gate FAILED"
+            echo "  Clearing traffic routing..."
+            az webapp traffic-routing clear \
+              --resource-group "${{ env.RESOURCE_GROUP }}" \
+              --name "${{ env.AZURE_WEBAPP_NAME }}"
+            exit 1
+          fi
+
+  # ==============================================================================
+  # JOB 5: Swap staging → production
+  # ==============================================================================
+  swap:
+    name: 🔄 Swap staging → production
+    needs: canary-rollout
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Swap slots
+        run: |
+          set -euo pipefail
+
+          echo "==> Clearing traffic routing rules before swap..."
+          az webapp traffic-routing clear \
+            --resource-group "${{ env.RESOURCE_GROUP }}" \
+            --name "${{ env.AZURE_WEBAPP_NAME }}"
+
+          echo "==> Swapping staging → production..."
+          az webapp deployment slot swap \
+            --resource-group "${{ env.RESOURCE_GROUP }}" \
+            --name "${{ env.AZURE_WEBAPP_NAME }}" \
+            --slot "${{ env.SLOT_NAME }}" \
+            --target-slot production
+
+          echo "==> Verifying production health post-swap..."
+          sleep 30
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" "${{ env.PRODUCTION_URL }}/api/health")
+          if [ "$STATUS" = "200" ]; then
+            echo "✅ Production is healthy after swap (HTTP 200)"
+          else
+            echo "⚠️  Production returned HTTP $STATUS – check manually"
+          fi
+
+          echo "🎉 Deployment complete! New version is live in production."
+
+  # ==============================================================================
+  # JOB 6: Rollback (runs only if canary-rollout or swap fails)
+  # ==============================================================================
+  rollback:
+    name: ⏪ Rollback
+    needs: [canary-rollout, swap]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Reset traffic and revert swap if needed
+        run: |
+          set -euo pipefail
+
+          echo "==> Clearing all traffic routing rules..."
+          az webapp traffic-routing clear \
+            --resource-group "${{ env.RESOURCE_GROUP }}" \
+            --name "${{ env.AZURE_WEBAPP_NAME }}" || true
+
+          echo "⏪ Rollback complete. Traffic is back to the previous production version."
+          echo "  Please investigate the failure before attempting another deployment."

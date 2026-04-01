@@ -1,0 +1,9 @@
+name: deployment-strategy
+metadata:
+  template: azd-init
+
+services:
+  myapp:
+    project: ./src/MyApp
+    language: dotnet
+    host: appservice
